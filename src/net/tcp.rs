@@ -2,10 +2,10 @@
 
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::net::TcpStream;
 
-use crate::frame::ctx::parse_timeout;
+use crate::frame::health::parse_seconds_threshold;
 use crate::frame::output::render_check;
 use crate::frame::result::{CheckResult, CheckStatus, Metric};
 use crate::frame::{exit, Ctx, ExitCode};
@@ -16,14 +16,15 @@ pub async fn check(
     warning: Option<&str>,
     critical: Option<&str>,
 ) -> Result<ExitCode> {
-    let warning_dur = warning
-        .map(parse_timeout)
-        .transpose()
-        .context("--warning")?;
-    let critical_dur = critical
-        .map(parse_timeout)
-        .transpose()
-        .context("--critical")?;
+    let thresholds = parse_seconds_threshold("--warning", warning)
+        .and_then(|w| Ok((w, parse_seconds_threshold("--critical", critical)?)));
+    let (warning_dur, critical_dur) = match thresholds {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return Ok(ExitCode::from(exit::unix::ARGUMENT_ERROR));
+        }
+    };
 
     let started = Instant::now();
     let connect_result = tokio::time::timeout(ctx.timeout, TcpStream::connect(address)).await;

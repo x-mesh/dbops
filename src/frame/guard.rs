@@ -6,11 +6,6 @@
 //! own `apply()` when the result is [`GuardDecision::Proceed`]. A
 //! [`GuardDecision::Declined`] must never be followed by any side effect.
 
-// Not called from any domain module yet. That lands with the M3
-// destructive-command tasks. Until then this is only reachable from this
-// module's own tests. Same reasoning as `plan`'s `#![allow(dead_code)]`.
-#![allow(dead_code)]
-
 use std::io::IsTerminal;
 
 use anyhow::{Context, Result};
@@ -41,11 +36,13 @@ pub enum GuardDecision {
 ///
 /// Rule order (first match wins):
 /// 1. `ctx.dry_run`: render the plan, return `DryRun` without asking anything.
+///    Every later step that asks the operator anything shows the same plan,
+///    with the profile and endpoint it targets, before asking.
 /// 2. Non-interactive (`stdin` is not a TTY) and `!ctx.yes`: refuse outright.
 /// 3. Protected profile: `confirm_name` must equal
 ///    [`PlanPreview::confirm_target`]. Non-interactively, any mismatch (or
 ///    missing flag) is a hard `Declined`; interactively, the operator gets
-///    a chance to type the name at a prompt instead.
+///    [`MAX_NAME_ATTEMPTS`] tries to type the name at a prompt instead.
 /// 4. Interactive and `!ctx.yes`: one last "really do this?" prompt.
 /// 5. Otherwise: `Proceed`.
 pub fn authorize(
@@ -54,7 +51,11 @@ pub fn authorize(
     confirm_name: Option<&str>,
 ) -> Result<GuardDecision> {
     if ctx.dry_run {
-        println!("{}", plan.render(ctx.json));
+        if ctx.json {
+            println!("{}", plan.render(true));
+        } else {
+            println!("{}\n{}", target_line(ctx), plan.render(false));
+        }
         return Ok(GuardDecision::DryRun);
     }
 
@@ -66,15 +67,31 @@ pub fn authorize(
     // stop re-asking it, exactly what a real `--yes` flag would already
     // have skipped.
     let mut yes = ctx.yes;
+    let mut plan_shown = false;
+    let mut name_attempts = 0;
 
     loop {
-        match evaluate(
+        let verdict = evaluate(
             is_tty,
             yes,
             ctx.profile.protected,
             confirm_name.as_deref(),
             expected_name,
-        ) {
+        );
+
+        // Anything the operator is asked to approve is shown first: a bare
+        // "apply 2 action(s)?" gives no way to tell which database on
+        // which host is about to be dropped.
+        let asks = matches!(
+            verdict,
+            Verdict::NeedsNameConfirmation | Verdict::NeedsFinalConfirmation
+        );
+        if asks && !plan_shown {
+            eprintln!("{}\n{}\n", target_line(ctx), plan.render(false));
+            plan_shown = true;
+        }
+
+        match verdict {
             Verdict::Proceed => return Ok(GuardDecision::Proceed),
             Verdict::DeclinedNonInteractive => {
                 eprintln!(
@@ -84,20 +101,40 @@ pub fn authorize(
                 return Ok(GuardDecision::Declined);
             }
             Verdict::DeclinedNameMismatch => {
-                eprintln!(
-                    "error: profile '{}' is protected; --confirm-name must exactly match '{}'",
-                    ctx.profile.name,
-                    expected_name.unwrap_or("<ambiguous plan target>"),
-                );
+                match expected_name {
+                    Some(expected) => eprintln!(
+                        "error: profile '{}' is protected; pass --confirm-name {expected} \
+                         (got {})",
+                        ctx.profile.name,
+                        confirm_name
+                            .as_deref()
+                            .map_or("no --confirm-name".to_string(), |n| format!("'{n}'")),
+                    ),
+                    None => eprintln!("{}", ambiguous_target_error(ctx)),
+                }
                 return Ok(GuardDecision::Declined);
             }
             Verdict::NeedsNameConfirmation => {
+                let Some(expected) = expected_name else {
+                    eprintln!("{}", ambiguous_target_error(ctx));
+                    return Ok(GuardDecision::Declined);
+                };
+                if let Some(given) = &confirm_name {
+                    eprintln!("'{given}' does not match '{expected}'");
+                }
+                if name_attempts == MAX_NAME_ATTEMPTS {
+                    eprintln!(
+                        "error: target name not confirmed after {MAX_NAME_ATTEMPTS} attempts"
+                    );
+                    return Ok(GuardDecision::Declined);
+                }
+                name_attempts += 1;
                 eprintln!(
-                    "profile '{}' is protected; type its name to continue",
+                    "profile '{}' is protected; type the target name '{expected}' to continue",
                     ctx.profile.name
                 );
                 let typed: String = Input::new()
-                    .with_prompt("confirm target name")
+                    .with_prompt("target name")
                     .interact_text()
                     .context("failed to read confirmation input")?;
                 confirm_name = Some(typed);
@@ -105,8 +142,9 @@ pub fn authorize(
             Verdict::NeedsFinalConfirmation => {
                 let proceed = Confirm::new()
                     .with_prompt(format!(
-                        "apply {} action(s)? this cannot be undone",
-                        plan.actions.len()
+                        "apply {} action(s) to profile '{}'? this cannot be undone",
+                        plan.actions.len(),
+                        ctx.profile.name
                     ))
                     .default(false)
                     .interact()
@@ -118,6 +156,34 @@ pub fn authorize(
             }
         }
     }
+}
+
+/// How many times the operator may retype a protected target's name before
+/// the run is declined, instead of re-prompting forever.
+const MAX_NAME_ATTEMPTS: usize = 3;
+
+/// `profile 'prod' (protected) -> pg01.internal:5432/app`
+fn target_line(ctx: &Ctx) -> String {
+    format!(
+        "profile '{}'{} -> {}",
+        ctx.profile.name,
+        if ctx.profile.protected {
+            " (protected)"
+        } else {
+            ""
+        },
+        ctx.profile
+            .endpoint()
+            .unwrap_or_else(|| "<endpoint not configured>".to_string()),
+    )
+}
+
+fn ambiguous_target_error(ctx: &Ctx) -> String {
+    format!(
+        "error: profile '{}' is protected and this plan touches more than one target, \
+         so it cannot be confirmed by name; run it against an unprotected profile",
+        ctx.profile.name
+    )
 }
 
 /// Pure decision core, injected with `is_tty` instead of reading `stdin`

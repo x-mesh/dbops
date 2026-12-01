@@ -30,30 +30,41 @@ pub struct OsArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum OsCommand {
-    /// Cluster health summary
+    /// Cluster status check: green/yellow/red (nagios exit codes; a bare
+    /// threshold number means a count of unassigned shards)
     Health(HealthArgs),
+    /// Per-node role, disk and heap usage
     Nodes,
+    /// Index listing with health, doc count and size
     Indices {
         /// Include system indices (names starting with '.'). Excluded by default.
         #[arg(long)]
         all: bool,
     },
+    /// Unassigned shards plus per-node shard distribution
     Shards,
+    /// Per-index document, size, indexing and search counters
     Stats {
+        /// Index name or pattern (default: all indices)
         #[arg(long, value_name = "PATTERN")]
         index: Option<String>,
     },
+    /// Create an index from a mapping file (destructive-command guard applies)
     Init {
         #[command(subcommand)]
         target: OsInitTarget,
     },
+    /// Drop and recreate an index, keeping its mapping (destructive-command guard applies)
     Reset {
         #[command(subcommand)]
         target: OsResetTarget,
     },
+    /// Bulk-insert an NDJSON file into an index (destructive-command guard applies)
     Seed {
+        /// Target index
         #[arg(long)]
         index: String,
+        /// NDJSON file, one JSON document per line
         #[arg(long)]
         file: PathBuf,
         /// Required to authorize this seed against a protected profile;
@@ -65,10 +76,13 @@ pub enum OsCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum OsInitTarget {
+    /// Create an index
     Index {
         name: String,
+        /// JSON request body for `PUT /<name>`, e.g. {"mappings": {...}}
         #[arg(long)]
         mapping: PathBuf,
+        /// Exit 0 instead of failing when the index already exists
         #[arg(long = "if-not-exists")]
         if_not_exists: bool,
         /// Required to authorize this init against a protected profile;
@@ -80,6 +94,7 @@ pub enum OsInitTarget {
 
 #[derive(Subcommand, Debug)]
 pub enum OsResetTarget {
+    /// Drop and recreate an index
     Index {
         name: String,
         /// Required to authorize this reset against a protected profile;

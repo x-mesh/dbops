@@ -4,11 +4,6 @@
 //! `ResolvedProfile` (and eventually connection builders) without a stray
 //! `{:?}`/`{}` on the containing struct ever printing the plaintext.
 
-// Only consumed by `config::resolve` right now (see its own
-// `#![allow(dead_code)]` for why that's still unreachable from `main.rs`).
-// Every item here is otherwise only exercised by this module's tests.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -21,6 +16,11 @@ use anyhow::{bail, Context, Result};
 /// as failed. Long enough for a keychain/vault CLI round trip, short enough
 /// that a hung command doesn't stall every `dbops` invocation.
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much of a failed `cmd:` secret's stderr is echoed back. Enough for a
+/// "permission denied"/"not logged in" line, short enough not to flood a
+/// one-line nagios status.
+const MAX_STDERR_CHARS: usize = 200;
 
 /// An unresolved secret source, as written in a config value or env var:
 /// `env:VAR_NAME`, `cmd:shell command`, or anything else, taken as a literal.
@@ -112,7 +112,13 @@ fn resolve_cmd(cmd: &str, timeout: Duration) -> Result<String> {
     };
 
     if !output.status.success() {
-        bail!("secret command exited with {}", output.status);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            bail!("secret command exited with {}", output.status);
+        }
+        let shown: String = stderr.chars().take(MAX_STDERR_CHARS).collect();
+        bail!("secret command exited with {}: {shown}", output.status);
     }
     let stdout =
         String::from_utf8(output.stdout).context("secret command output is not valid UTF-8")?;

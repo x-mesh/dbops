@@ -52,10 +52,11 @@ pub async fn connect(
 
     let connector = build_connector(insecure);
 
+    let target = describe_target(profile);
     let (client, connection) = tokio::time::timeout(timeout, config.connect(connector))
         .await
-        .context("connection timed out")?
-        .context("connection failed")?;
+        .with_context(|| format!("connection to {target} timed out after {timeout:?}"))?
+        .with_context(|| format!("connection to {target} failed"))?;
 
     // tokio-postgres splits the client handle from the connection driver;
     // the driver future must be polled somewhere or every query on `client`
@@ -70,6 +71,25 @@ pub async fn connect(
     });
 
     Ok(client)
+}
+
+/// `host:port/db`, with a hint when the host is the silent built-in default:
+/// a missing or misspelled host setting otherwise surfaces only as a bare
+/// "connection refused" against a host the operator never named.
+fn describe_target(profile: &PostgresProfile) -> String {
+    let host = profile.host.as_deref().unwrap_or(DEFAULT_HOST);
+    let port = profile.port.unwrap_or(DEFAULT_PORT);
+    let db = profile
+        .dbname
+        .as_deref()
+        .map(|d| format!("/{d}"))
+        .unwrap_or_default();
+    let hint = if profile.host.is_none() {
+        " (default host; set DBOPS_PG_HOST or [profiles.<name>.postgres] host)"
+    } else {
+        ""
+    };
+    format!("{host}:{port}{db}{hint}")
 }
 
 fn build_connector(insecure: bool) -> MakeRustlsConnect {

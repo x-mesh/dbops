@@ -6,9 +6,13 @@ use clap::Args;
 /// Shared threshold flags for every `health` subcommand across domains.
 #[derive(Args, Debug)]
 pub struct HealthArgs {
+    /// WARNING threshold: a duration (500ms, 5s, 2m) or a bare number in
+    /// this check's own unit (see the command description)
     #[arg(long, value_name = "VAL")]
     pub warning: Option<String>,
 
+    /// CRITICAL threshold: a duration (500ms, 5s, 2m) or a bare number in
+    /// this check's own unit (see the command description)
     #[arg(long, value_name = "VAL")]
     pub critical: Option<String>,
 }
@@ -102,6 +106,18 @@ pub fn parse_threshold(raw: &str) -> Result<Threshold> {
     })
 }
 
+/// Parse an optional time threshold flag (`http check`/`tcp check`) where a
+/// bare number means seconds. Same grammar as [`parse_threshold`], so `0`
+/// and fractions like `0.5` are accepted exactly as on every `health`.
+pub fn parse_seconds_threshold(flag: &str, raw: Option<&str>) -> Result<Option<Duration>> {
+    raw.map(|value| {
+        parse_threshold(value)
+            .map(|t| Duration::from_secs_f64(t.as_seconds()))
+            .map_err(|err| anyhow::anyhow!("invalid {flag} value: {err:#}"))
+    })
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +192,25 @@ mod tests {
             Threshold::Duration(Duration::from_secs(1)).as_millis_f64(),
             1000.0
         );
+    }
+
+    #[test]
+    fn seconds_threshold_accepts_zero_fractions_and_durations() {
+        assert_eq!(
+            parse_seconds_threshold("--warning", Some("0.5")).unwrap(),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_seconds_threshold("--warning", Some("0")).unwrap(),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_seconds_threshold("--warning", Some("250ms")).unwrap(),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(parse_seconds_threshold("--warning", None).unwrap(), None);
+        let err = parse_seconds_threshold("--critical", Some("5x")).unwrap_err();
+        assert!(err.to_string().contains("--critical"));
     }
 
     #[test]

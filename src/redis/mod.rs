@@ -19,13 +19,19 @@ pub struct RedisArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum RedisCommand {
-    /// Instance health summary
+    /// PING round-trip check (nagios exit codes; a bare threshold number
+    /// means milliseconds)
     Health(HealthArgs),
+    /// Memory usage, fragmentation and evictions
     Stats,
+    /// Key and expiring-key counts per logical DB
     Keyspace,
+    /// Role, connected replicas and offset lag
     Replication,
+    /// Slowest recent commands (durations in microseconds)
     Slowlog {
-        #[arg(long = "n", value_name = "N")]
+        /// How many entries to show [default: 10]
+        #[arg(short = 'n', long = "n", visible_alias = "count", value_name = "N")]
         n: Option<u32>,
     },
 }

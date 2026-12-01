@@ -15,8 +15,11 @@ pub struct HttpArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum HttpCommand {
+    /// Check an HTTP(S) URL: status, response time and TLS certificate
+    /// expiry (nagios exit codes; a bare threshold number means seconds)
     Check {
         url: String,
+        /// Fail CRITICAL unless the response has exactly this status
         #[arg(long = "expect-status", value_name = "CODE")]
         expect_status: Option<u16>,
         /// Response-time WARNING threshold, e.g. `500ms`, `2s`.
@@ -36,6 +39,8 @@ pub struct TcpArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum TcpCommand {
+    /// Check that a TCP port accepts connections (nagios exit codes; a
+    /// bare threshold number means seconds)
     Check {
         #[arg(value_name = "HOST:PORT")]
         address: String,

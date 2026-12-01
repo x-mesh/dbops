@@ -7,13 +7,6 @@
 //! without extra confirmation. A missing config file is not an error:
 //! every field can also come from an env var or (eventually) a CLI flag.
 
-// `resolve()` isn't threaded into `main.rs`/`Ctx` yet. That lands with the
-// task that wires `ResolvedProfile` into the domain modules (see
-// `frame::ctx::Ctx`, which has the same `#[allow(dead_code)]` for the same
-// reason). Until then everything below is only reachable from this module's
-// own tests, which trips `dead_code` on every item transitively.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::frame::cli::Cli;
+use crate::frame::cli::{Cli, Engine};
 use crate::frame::secret::{Secret, SecretRef};
 
 /// `DBOPS_<DB>_<FIELD>` env var names, kept as named constants so the
@@ -49,6 +42,9 @@ mod env_keys {
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedProfile {
     pub name: String,
+    /// The engine this profile was resolved for; only that engine's fields
+    /// are populated.
+    pub engine: Option<Engine>,
     /// `true` if `name` is listed under `[safety] protected_profiles` in
     /// the config file. Destructive domain commands should use this to
     /// require extra confirmation.
@@ -57,6 +53,60 @@ pub struct ResolvedProfile {
     pub mongodb: MongoProfile,
     pub postgres: PostgresProfile,
     pub redis: RedisProfile,
+}
+
+impl ResolvedProfile {
+    /// Where this profile points, credentials stripped, for the guard's
+    /// plan header: the one fact an operator about to drop something most
+    /// needs to see, and the one a misspelled setting silently changes.
+    pub fn endpoint(&self) -> Option<String> {
+        match self.engine? {
+            Engine::Postgres => {
+                let pg = &self.postgres;
+                let db = pg
+                    .dbname
+                    .as_deref()
+                    .map(|d| format!("/{d}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "{}:{}{db}",
+                    pg.host.as_deref().unwrap_or("localhost"),
+                    pg.port.unwrap_or(5432)
+                ))
+            }
+            Engine::Mongo => self
+                .mongodb
+                .uri
+                .as_ref()
+                .map(|u| strip_userinfo(u.expose())),
+            Engine::Redis => self.redis.uri.as_ref().map(|u| strip_userinfo(u.expose())),
+            Engine::OpenSearch => (!self.opensearch.hosts.is_empty()).then(|| {
+                self.opensearch
+                    .hosts
+                    .iter()
+                    .map(|h| strip_userinfo(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }),
+        }
+    }
+}
+
+/// `scheme://user:pass@host:port/path?query` -> `scheme://host:port/path`.
+/// The query is dropped too: mongo URIs can carry credentials-adjacent
+/// options there (`authSource`, tls key paths).
+fn strip_userinfo(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path = path.split('?').next().unwrap_or("");
+    format!("{scheme}{host}{path}")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,6 +138,7 @@ pub struct RedisProfile {
 // --- TOML file schema (raw, pre-merge) --------------------------------------
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     default_profile: Option<String>,
     #[serde(default)]
@@ -97,12 +148,14 @@ struct FileConfig {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct SafetyConfig {
     #[serde(default)]
     protected_profiles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileProfile {
     opensearch: Option<FileOpenSearch>,
     mongodb: Option<FileMongo>,
@@ -111,6 +164,7 @@ struct FileProfile {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileOpenSearch {
     #[serde(default)]
     hosts: Vec<String>,
@@ -119,11 +173,13 @@ struct FileOpenSearch {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileMongo {
     uri: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FilePostgres {
     host: Option<String>,
     port: Option<u16>,
@@ -133,6 +189,7 @@ struct FilePostgres {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileRedis {
     uri: Option<String>,
 }
@@ -154,6 +211,14 @@ pub fn resolve(
     env: &HashMap<String, String>,
     config_path: Option<&Path>,
 ) -> Result<ResolvedProfile> {
+    // `http`/`tcp`/`sys` read nothing from a profile, so a broken or
+    // half-edited config file must not take those checks down with it.
+    if cli.command.engine().is_none() {
+        return Ok(ResolvedProfile {
+            name: cli.profile.clone().unwrap_or_else(|| "default".to_string()),
+            ..ResolvedProfile::default()
+        });
+    }
     let loaded = load_file_config(config_path)?;
     let file = &loaded.data;
 
@@ -166,6 +231,14 @@ pub fn resolve(
     .to_string();
 
     let file_profile = file.profiles.get(&profile_name);
+    let requested_explicitly = cli.profile.is_some() || env.contains_key(env_keys::PROFILE);
+    if requested_explicitly && !loaded.file_present {
+        eprintln!(
+            "warning: profile '{profile_name}' requested but no config file was found ({}); \
+             connection settings come from DBOPS_* env vars only",
+            loaded.path.display()
+        );
+    }
     if loaded.file_present && !file.profiles.is_empty() && file_profile.is_none() {
         let available: Vec<&str> = file.profiles.keys().map(String::as_str).collect();
         anyhow::bail!(
@@ -180,73 +253,108 @@ pub fn resolve(
         .iter()
         .any(|p| p == &profile_name);
 
-    let os_file = file_profile.and_then(|p| p.opensearch.as_ref());
-    let opensearch = OpenSearchProfile {
-        hosts: pick_vec(
-            env.get(env_keys::OS_HOSTS).map(String::as_str),
-            os_file.map(|o| o.hosts.as_slice()),
-        ),
-        username: pick_secret(
-            None,
-            env.get(env_keys::OS_USERNAME).map(String::as_str),
-            os_file.and_then(|o| o.username.as_deref()),
-        )?,
-        password: pick_secret(
-            None,
-            env.get(env_keys::OS_PASSWORD).map(String::as_str),
-            os_file.and_then(|o| o.password.as_deref()),
-        )?,
+    // Only the engine the command talks to is resolved: a `cmd:` secret is
+    // a real subprocess (vault, a keychain CLI) that can be slow or down,
+    // and `dbops redis health` must not fail or stall on a mongo secret.
+    let engine = cli.command.engine();
+    let field = |section: &str, key: &str, env_key: &str| -> String {
+        if env.contains_key(env_key) {
+            env_key.to_string()
+        } else {
+            format!("[profiles.{profile_name}.{section}] {key}")
+        }
     };
 
-    let mongo_file = file_profile.and_then(|p| p.mongodb.as_ref());
-    let mongodb = MongoProfile {
-        uri: pick_secret(
-            None,
-            env.get(env_keys::MONGO_URI).map(String::as_str),
-            mongo_file.and_then(|m| m.uri.as_deref()),
-        )?,
+    let opensearch = if engine == Some(Engine::OpenSearch) {
+        let os_file = file_profile.and_then(|p| p.opensearch.as_ref());
+        OpenSearchProfile {
+            hosts: pick_vec(
+                env.get(env_keys::OS_HOSTS).map(String::as_str),
+                os_file.map(|o| o.hosts.as_slice()),
+            ),
+            username: pick_secret(
+                &field("opensearch", "username", env_keys::OS_USERNAME),
+                None,
+                env.get(env_keys::OS_USERNAME).map(String::as_str),
+                os_file.and_then(|o| o.username.as_deref()),
+            )?,
+            password: pick_secret(
+                &field("opensearch", "password", env_keys::OS_PASSWORD),
+                None,
+                env.get(env_keys::OS_PASSWORD).map(String::as_str),
+                os_file.and_then(|o| o.password.as_deref()),
+            )?,
+        }
+    } else {
+        OpenSearchProfile::default()
     };
 
-    let pg_file = file_profile.and_then(|p| p.postgres.as_ref());
-    let postgres = PostgresProfile {
-        host: pick_owned(
-            None,
-            env.get(env_keys::PG_HOST).map(String::as_str),
-            pg_file.and_then(|p| p.host.as_deref()),
-        ),
-        port: pick_port(
-            None,
-            env.get(env_keys::PG_PORT).map(String::as_str),
-            pg_file.and_then(|p| p.port),
-        )?,
-        user: pick_secret(
-            None,
-            env.get(env_keys::PG_USER).map(String::as_str),
-            pg_file.and_then(|p| p.user.as_deref()),
-        )?,
-        password: pick_secret(
-            None,
-            env.get(env_keys::PG_PASSWORD).map(String::as_str),
-            pg_file.and_then(|p| p.password.as_deref()),
-        )?,
-        dbname: pick_owned(
-            None,
-            env.get(env_keys::PG_DBNAME).map(String::as_str),
-            pg_file.and_then(|p| p.dbname.as_deref()),
-        ),
+    let mongodb = if engine == Some(Engine::Mongo) {
+        let mongo_file = file_profile.and_then(|p| p.mongodb.as_ref());
+        MongoProfile {
+            uri: pick_secret(
+                &field("mongodb", "uri", env_keys::MONGO_URI),
+                None,
+                env.get(env_keys::MONGO_URI).map(String::as_str),
+                mongo_file.and_then(|m| m.uri.as_deref()),
+            )?,
+        }
+    } else {
+        MongoProfile::default()
     };
 
-    let redis_file = file_profile.and_then(|p| p.redis.as_ref());
-    let redis = RedisProfile {
-        uri: pick_secret(
-            None,
-            env.get(env_keys::REDIS_URI).map(String::as_str),
-            redis_file.and_then(|r| r.uri.as_deref()),
-        )?,
+    let postgres = if engine == Some(Engine::Postgres) {
+        let pg_file = file_profile.and_then(|p| p.postgres.as_ref());
+        PostgresProfile {
+            host: pick_owned(
+                None,
+                env.get(env_keys::PG_HOST).map(String::as_str),
+                pg_file.and_then(|p| p.host.as_deref()),
+            ),
+            port: pick_port(
+                None,
+                env.get(env_keys::PG_PORT).map(String::as_str),
+                pg_file.and_then(|p| p.port),
+            )?,
+            user: pick_secret(
+                &field("postgres", "user", env_keys::PG_USER),
+                None,
+                env.get(env_keys::PG_USER).map(String::as_str),
+                pg_file.and_then(|p| p.user.as_deref()),
+            )?,
+            password: pick_secret(
+                &field("postgres", "password", env_keys::PG_PASSWORD),
+                None,
+                env.get(env_keys::PG_PASSWORD).map(String::as_str),
+                pg_file.and_then(|p| p.password.as_deref()),
+            )?,
+            dbname: pick_owned(
+                None,
+                env.get(env_keys::PG_DBNAME).map(String::as_str),
+                pg_file.and_then(|p| p.dbname.as_deref()),
+            ),
+        }
+    } else {
+        PostgresProfile::default()
+    };
+
+    let redis = if engine == Some(Engine::Redis) {
+        let redis_file = file_profile.and_then(|p| p.redis.as_ref());
+        RedisProfile {
+            uri: pick_secret(
+                &field("redis", "uri", env_keys::REDIS_URI),
+                None,
+                env.get(env_keys::REDIS_URI).map(String::as_str),
+                redis_file.and_then(|r| r.uri.as_deref()),
+            )?,
+        }
+    } else {
+        RedisProfile::default()
     };
 
     Ok(ResolvedProfile {
         name: profile_name,
+        engine,
         protected,
         opensearch,
         mongodb,
@@ -273,13 +381,21 @@ fn pick_owned(flag: Option<&str>, env: Option<&str>, config: Option<&str>) -> Op
     pick(flag, env, config).map(str::to_string)
 }
 
+/// `field` names where the value came from (an env var, or a config
+/// key), so a failing `cmd:`/`env:` reference says which setting broke.
 fn pick_secret(
+    field: &str,
     flag: Option<&str>,
     env: Option<&str>,
     config: Option<&str>,
 ) -> Result<Option<Secret>> {
     match pick(flag, env, config) {
-        Some(raw) => Ok(Some(Secret::from(SecretRef::parse(raw).resolve()?))),
+        Some(raw) => {
+            let value = SecretRef::parse(raw)
+                .resolve()
+                .with_context(|| format!("failed to resolve {field}"))?;
+            Ok(Some(Secret::from(value)))
+        }
         None => Ok(None),
     }
 }
@@ -314,6 +430,8 @@ fn pick_vec(env: Option<&str>, config: Option<&[String]>) -> Vec<String> {
 
 struct LoadedConfig {
     data: FileConfig,
+    /// Where the config was looked for, for diagnostics.
+    path: PathBuf,
     /// Whether an actual file was found and parsed, as opposed to falling
     /// back to an empty default because no config file exists anywhere.
     /// Used to decide whether an unknown profile name is a hard error (the
@@ -331,9 +449,10 @@ fn load_file_config(explicit_path: Option<&Path>) -> Result<LoadedConfig> {
         Some(p) => p.to_path_buf(),
         None => match default_config_path() {
             Some(p) if p.exists() => p,
-            _ => {
+            other => {
                 return Ok(LoadedConfig {
                     data: FileConfig::default(),
+                    path: other.unwrap_or_else(|| PathBuf::from("~/.dbops.toml")),
                     file_present: false,
                 })
             }
@@ -346,6 +465,7 @@ fn load_file_config(explicit_path: Option<&Path>) -> Result<LoadedConfig> {
         }
         return Ok(LoadedConfig {
             data: FileConfig::default(),
+            path,
             file_present: false,
         });
     }
@@ -360,6 +480,7 @@ fn load_file_config(explicit_path: Option<&Path>) -> Result<LoadedConfig> {
         .with_context(|| format!("failed to parse config file: {}", path.display()))?;
     Ok(LoadedConfig {
         data,
+        path,
         file_present: true,
     })
 }
@@ -397,13 +518,28 @@ mod tests {
 
     use super::*;
     use crate::frame::cli::Commands;
-    use crate::sys::{SysArgs, SysCommand};
+    use crate::mongo::{MongoArgs, MongoCommand};
+    use crate::pg::{PgArgs, PgCommand};
+
+    fn pg_command() -> Commands {
+        Commands::Pg(PgArgs {
+            command: PgCommand::Vacuum,
+        })
+    }
+
+    fn mongo_command() -> Commands {
+        Commands::Mongo(MongoArgs {
+            command: MongoCommand::Oplog,
+        })
+    }
 
     fn test_cli(profile: Option<&str>) -> Cli {
+        cli_for(pg_command(), profile)
+    }
+
+    fn cli_for(command: Commands, profile: Option<&str>) -> Cli {
         Cli {
-            command: Commands::Sys(SysArgs {
-                command: SysCommand::Check,
-            }),
+            command,
             profile: profile.map(str::to_string),
             config: None,
             json: false,
@@ -581,6 +717,23 @@ mod tests {
         fs::remove_file(path).ok();
     }
 
+    #[test]
+    fn misspelled_config_keys_are_rejected() {
+        for contents in [
+            "[profiles.prod.postgresql]\nhost = \"pg.internal\"\n",
+            "[profiles.prod.postgres]\nhots = \"pg.internal\"\n",
+            "default_profiel = \"prod\"\n",
+        ] {
+            let path = write_temp_config(contents);
+            let err = resolve(&test_cli(None), &empty_env(), Some(&path)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("unknown field"),
+                "{contents:?} -> {err:#}"
+            );
+            fs::remove_file(path).ok();
+        }
+    }
+
     // --- protected profiles --------------------------------------------------
 
     #[test]
@@ -638,6 +791,58 @@ mod tests {
 
         let debug = format!("{profile:?}");
         assert!(!debug.contains("supersecretvalue"));
+
+        let mongo = resolve(&cli_for(mongo_command(), Some("prod")), &env, Some(&path)).unwrap();
+        assert!(mongo.mongodb.uri.is_some());
+        assert!(!format!("{mongo:?}").contains("supersecretvalue"));
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn strip_userinfo_removes_credentials_and_query() {
+        assert_eq!(
+            strip_userinfo("mongodb://user:pw@m1:27017,m2:27017/app?authSource=admin"),
+            "mongodb://m1:27017,m2:27017/app"
+        );
+        assert_eq!(
+            strip_userinfo("rediss://:pw@r1:6380/0"),
+            "rediss://r1:6380/0"
+        );
+        assert_eq!(strip_userinfo("https://os1:9200"), "https://os1:9200");
+        assert_eq!(strip_userinfo("host-only"), "host-only");
+    }
+
+    #[test]
+    fn engine_free_commands_ignore_a_broken_config() {
+        use crate::sys::{SysArgs, SysCommand};
+        let path = write_temp_config("[profiles.prod.postgresql]\nhost = \"x\"\n");
+        let sys = Commands::Sys(SysArgs {
+            command: SysCommand::Check,
+        });
+        assert!(resolve(&cli_for(sys, None), &empty_env(), Some(&path)).is_ok());
+        assert!(resolve(&test_cli(None), &empty_env(), Some(&path)).is_err());
+        fs::remove_file(path).ok();
+    }
+
+    // --- engine-scoped secret resolution ----------------------------------------
+
+    #[test]
+    fn another_engines_failing_secret_does_not_break_this_command() {
+        let path = write_temp_config(
+            "[profiles.prod.postgres]\nhost = \"pg.internal\"\n\
+             [profiles.prod.mongodb]\nuri = \"cmd:exit 7\"\n",
+        );
+        let env = empty_env();
+
+        let pg = resolve(&test_cli(Some("prod")), &env, Some(&path)).unwrap();
+        assert_eq!(pg.postgres.host.as_deref(), Some("pg.internal"));
+
+        let err = resolve(&cli_for(mongo_command(), Some("prod")), &env, Some(&path)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("[profiles.prod.mongodb] uri"),
+            "{err:#}"
+        );
 
         fs::remove_file(path).ok();
     }

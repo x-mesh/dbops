@@ -6,19 +6,15 @@
 //! shows first: one plan, two consumers, never two descriptions of the
 //! same operation drifting apart.
 
-// Not wired into any domain module yet. That lands with the M3
-// destructive-command tasks (`init`/`reset`/`seed`), which build a
-// `PlanPreview` and hand it to `guard::authorize`. Until then this is only
-// reachable from this module's own tests. Same reasoning as
-// `config`/`secret`'s `#![allow(dead_code)]`.
-#![allow(dead_code)]
-
 use serde::Serialize;
 
 /// Category of a single planned action. `Other` is an escape hatch for
 /// domain-specific operations (e.g. an OpenSearch reindex) that don't fit
 /// the common set below, so this enum doesn't have to anticipate every
 /// domain module's vocabulary up front.
+// The full vocabulary is part of the plan's JSON contract even though not
+// every kind has a command emitting it yet.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionKind {

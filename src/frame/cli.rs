@@ -50,7 +50,7 @@ pub struct Cli {
         long = "verbose",
         global = true,
         action = clap::ArgAction::Count,
-        help = "Increase verbosity (-v, -vv, -vvv)"
+        help = "Print the profile and endpoint being used to stderr"
     )]
     pub verbose: u8,
 }
@@ -80,4 +80,51 @@ pub enum Commands {
     /// Replace this binary in place with the newest published release
     /// (honors the global `--dry-run` and `--json`)
     Update(update::UpdateArgs),
+}
+
+/// The database engine a subcommand connects to, so config resolution only
+/// touches (and only runs `cmd:` secrets for) that engine's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    OpenSearch,
+    Mongo,
+    Postgres,
+    Redis,
+}
+
+impl Commands {
+    pub fn engine(&self) -> Option<Engine> {
+        match self {
+            Commands::Os(_) => Some(Engine::OpenSearch),
+            Commands::Mongo(_) => Some(Engine::Mongo),
+            Commands::Pg(_) => Some(Engine::Postgres),
+            Commands::Redis(_) => Some(Engine::Redis),
+            _ => None,
+        }
+    }
+
+    /// `(domain, command)` for subcommands bound by the nagios exit-code
+    /// contract, so a failure before the check even runs (bad config, a
+    /// failing secret command) still reaches the monitor as a proper
+    /// `<DOMAIN> <COMMAND> UNKNOWN: ...` line instead of a bare stderr error.
+    pub fn nagios_check(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Commands::Os(a) if matches!(a.command, os::OsCommand::Health(_)) => {
+                Some(("os", "health"))
+            }
+            Commands::Mongo(a) if matches!(a.command, mongo::MongoCommand::Health(_)) => {
+                Some(("mongo", "health"))
+            }
+            Commands::Pg(a) if matches!(a.command, pg::PgCommand::Health(_)) => {
+                Some(("pg", "health"))
+            }
+            Commands::Redis(a) if matches!(a.command, redis::RedisCommand::Health(_)) => {
+                Some(("redis", "health"))
+            }
+            Commands::Http(_) => Some(("http", "check")),
+            Commands::Tcp(_) => Some(("tcp", "check")),
+            Commands::Sys(_) => Some(("sys", "check")),
+            _ => None,
+        }
+    }
 }

@@ -29,7 +29,8 @@ dbops pg health --json; echo "exit=$?"
 
 Global flags (available on every subcommand): `--profile <NAME>`
 `--config <PATH>` `--json` `--timeout <DUR>` (default `5s`) `--dry-run`
-`--yes` `--insecure` `-v/--verbose`
+`--yes` `--insecure` `-v/--verbose` (prints the profile and endpoint in use
+to stderr)
 
 ### os (OpenSearch / Elasticsearch-compatible)
 
@@ -65,7 +66,7 @@ Global flags (available on every subcommand): `--profile <NAME>`
 | `pg health` | Primary/standby lag (nagios) | `--warning` `--critical` |
 | `pg stats` | Database statistics | `--db` |
 | `pg tables` | Top N largest tables | `--top <N>` |
-| `pg queries` | Long-running queries | `--long-running` `--threshold` |
+| `pg queries` | Active queries, longest first | `--long-running` `--threshold` (implies `--long-running`) |
 | `pg vacuum` | Vacuum / freeze status | |
 | `pg replication` | Replication status | |
 | `pg init schema` | Apply a SQL file (transaction-wrapped) | `--file` `--db` `--confirm-name` |
@@ -89,7 +90,7 @@ being rolled back.
 | `redis stats` | `INFO` summary | |
 | `redis keyspace` | Per-DB key statistics | |
 | `redis replication` | Replication status | |
-| `redis slowlog` | Slowest recent commands | `--n <N>` (default 10) |
+| `redis slowlog` | Slowest recent commands | `-n/--count <N>` (default 10) |
 
 ### Everything else
 
@@ -278,6 +279,17 @@ shell command (5s timeout, trailing newline stripped). Anything else is taken
 as a literal. If the config file's mode is not `0600`, a warning is printed at
 startup.
 
+Only the engine a command talks to is resolved: `dbops redis health` never runs
+the mongo `cmd:` secret, so a down vault for one engine can't break the others.
+`http`/`tcp`/`sys` don't read the config file at all. A failing secret names
+the setting that broke (e.g. `[profiles.prod.mongodb] uri`) and echoes the
+command's stderr.
+
+Unknown keys are rejected instead of ignored: a misspelled
+`[profiles.prod.postgresql]` or `hots = ...` fails with the key's line and the
+valid names, rather than silently falling back to `localhost`. Connection
+errors name the host they tried, and `-v` prints it before connecting.
+
 ### `DBOPS_*` environment variables
 
 | Variable | Field it sets |
@@ -355,9 +367,14 @@ order, first match wins:
 2. **Non-TTY (script/cron) without `--yes`**: always refused, exit 2. This is
    what stops an automation script from destroying something by accident.
 3. **Protected profile** (`[safety] protected_profiles`): `--confirm-name
-   <target name>` must match exactly. On a TTY you are prompted to retype the
-   name; on a non-TTY it is refused immediately (exit 2).
+   <target name>` must match exactly. On a TTY you are prompted to type the
+   name (the prompt shows it; 3 attempts); on a non-TTY it is refused
+   immediately (exit 2) with the expected value in the error.
 4. **TTY without `--yes`**: a final "really do this?" prompt.
+
+Before any prompt, the plan is printed with the profile and endpoint it
+targets (`profile 'prod' (protected) -> pg01.internal:5432/app`), the same
+header `--dry-run` shows.
 5. Only after all of the above does anything actually get applied.
 
 In other words: `--yes` is mandatory in CI and automation, and on a protected

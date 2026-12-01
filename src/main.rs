@@ -49,10 +49,28 @@ async fn main() -> ExitCode {
     let ctx = match Ctx::build(&cli) {
         Ok(ctx) => ctx,
         Err(err) => {
+            if let Some((domain, command)) = cli.command.nagios_check() {
+                let result = frame::result::CheckResult {
+                    status: frame::result::CheckStatus::Unknown,
+                    summary: format!("configuration error: {err:#}"),
+                    metrics: vec![],
+                };
+                println!(
+                    "{}",
+                    frame::output::render_check(domain, command, &result, cli.json)
+                );
+                return ExitCode::from(frame::exit::from_status(result.status));
+            }
             eprintln!("error: {err:#}");
             return ExitCode::from(frame::exit::unix::ARGUMENT_ERROR);
         }
     };
+
+    if ctx.verbose > 0 {
+        if let Some(endpoint) = ctx.profile.endpoint() {
+            eprintln!("dbops: profile '{}' -> {endpoint}", ctx.profile.name);
+        }
+    }
 
     let result = match &cli.command {
         Commands::Os(args) => os::run(args, &ctx).await,

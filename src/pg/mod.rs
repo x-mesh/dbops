@@ -25,32 +25,46 @@ pub struct PgArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PgCommand {
-    /// Cluster health summary
+    /// Primary/standby replication lag check (nagios exit codes; a bare
+    /// threshold number means seconds of lag)
     Health(HealthArgs),
+    /// Database size, connections vs max_connections, idle-in-transaction sessions
     Stats {
+        /// Database to report on (default: the profile's database)
         #[arg(long)]
         db: Option<String>,
     },
+    /// Largest tables by total size
     Tables {
+        /// How many tables to list [default: 20]
         #[arg(long, value_name = "N")]
         top: Option<u32>,
     },
+    /// Active queries, longest-running first
     Queries {
+        /// Only queries running longer than --threshold
         #[arg(long = "long-running")]
         long_running: bool,
+        /// Minimum runtime for --long-running, e.g. 30s, 5m [default: 5m];
+        /// giving it implies --long-running
         #[arg(long, value_name = "DUR")]
         threshold: Option<String>,
     },
+    /// Last (auto)vacuum and transaction-ID wraparound risk per table
     Vacuum,
+    /// Per-standby replication state (on a primary) or own replay lag (on a standby)
     Replication,
+    /// Apply a SQL schema file (destructive-command guard applies)
     Init {
         #[command(subcommand)]
         target: PgInitTarget,
     },
+    /// List, create or grant roles
     Users {
         #[command(subcommand)]
         action: PgUsersAction,
     },
+    /// Drop and recreate a database (destructive-command guard applies)
     Reset {
         #[command(subcommand)]
         target: PgResetTarget,
@@ -65,6 +79,7 @@ pub enum PgInitTarget {
     /// and a failure is reported by statement number rather than rolled
     /// back.
     Schema {
+        /// SQL file to apply
         #[arg(long)]
         file: PathBuf,
         /// Database to apply the file against (defaults to the resolved
@@ -99,6 +114,7 @@ pub enum PgUsersAction {
         /// No-op (exit 0) instead of erroring when the role already exists.
         #[arg(long = "if-not-exists")]
         if_not_exists: bool,
+        /// Required on a protected profile; must equal the role name
         #[arg(long = "confirm-name", value_name = "NAME")]
         confirm_name: Option<String>,
     },
@@ -106,11 +122,13 @@ pub enum PgUsersAction {
     Grant {
         /// The role/user receiving the grant.
         name: String,
+        /// Role to grant membership in
         #[arg(long)]
         role: String,
         /// Also GRANT ALL PRIVILEGES ON DATABASE <db> TO <name>.
         #[arg(long)]
         db: Option<String>,
+        /// Required on a protected profile; must equal the grantee name
         #[arg(long = "confirm-name", value_name = "NAME")]
         confirm_name: Option<String>,
     },
@@ -123,6 +141,7 @@ pub enum PgResetTarget {
     /// can't drop itself.
     Db {
         name: String,
+        /// Required on a protected profile; must equal the database name
         #[arg(long = "confirm-name", value_name = "NAME")]
         confirm_name: Option<String>,
     },

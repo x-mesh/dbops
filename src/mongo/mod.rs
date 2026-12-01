@@ -23,23 +23,32 @@ pub struct MongoArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum MongoCommand {
-    /// Replica set health summary
+    /// Replica set health check (nagios exit codes; a bare threshold
+    /// number means seconds of replication lag)
     Health(HealthArgs),
+    /// Per-member replica set status
     Replset,
+    /// Per-database summary, or per-collection detail with --db
     Stats {
+        /// Show this database's collections instead of the database list
         #[arg(long)]
         db: Option<String>,
     },
+    /// Oplog window and size
     Oplog,
+    /// Current, available and total-created connections
     Connections,
+    /// Create a database or user (destructive-command guard applies)
     Init {
         #[command(subcommand)]
         target: MongoInitTarget,
     },
+    /// Drop a database (destructive-command guard applies)
     Reset {
         #[command(subcommand)]
         target: MongoResetTarget,
     },
+    /// Insert NDJSON or a JSON array into a collection (destructive-command guard applies)
     Seed {
         /// Target collection: "db.collection", or a bare collection name paired with --db
         #[arg(long)]
@@ -58,16 +67,20 @@ pub enum MongoCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum MongoInitTarget {
+    /// Create a database
     Db {
         name: String,
         /// Must match the single planned target to authorize against a protected profile
         #[arg(long = "confirm-name")]
         confirm_name: Option<String>,
     },
+    /// Create a user; its --confirm-name target is "<db>.<name>"
     User {
         name: String,
+        /// Role to grant, e.g. readWrite
         #[arg(long)]
         role: String,
+        /// Database the user and role belong to
         #[arg(long)]
         db: String,
         /// Visible via `ps`/shell history. Prefer the DBOPS_NEW_USER_PASSWORD env var
@@ -84,6 +97,7 @@ pub enum MongoInitTarget {
 
 #[derive(Subcommand, Debug)]
 pub enum MongoResetTarget {
+    /// Drop a database (mongo has no separate recreate step)
     Db {
         name: String,
         /// Must match the single planned target to authorize against a protected profile

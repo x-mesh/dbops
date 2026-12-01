@@ -60,12 +60,27 @@ fn render_metric(m: &Metric) -> String {
     format!(
         "{}={}{};{};{}",
         escape_control_chars(&m.name),
-        m.value,
+        format_perf_value(m.value),
         m.unit.as_deref().unwrap_or(""),
         m.warn.as_deref().unwrap_or(""),
         m.crit.as_deref().unwrap_or(""),
     )
 }
+
+/// At most [`PERF_DECIMALS`] decimals, trailing zeros dropped:
+/// `116.13033300000001` -> `116.13`, `85.0` -> `85`. Text mode only;
+/// `--json` keeps the full-precision value.
+fn format_perf_value(value: f64) -> String {
+    let fixed = format!("{value:.PERF_DECIMALS$}");
+    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+const PERF_DECIMALS: usize = 2;
 
 fn colorize(status: CheckStatus, text: &str, tty: bool) -> String {
     if !tty {
@@ -189,6 +204,26 @@ mod tests {
         let out = render_check("pg", "diskcheck", &result, false);
         assert!(out.starts_with("PG DISKCHECK CRITICAL: disk usage critical"));
         assert!(out.contains("disk_pct=85%;80;90"));
+    }
+
+    #[test]
+    fn perfdata_values_are_rounded_in_text_but_not_json() {
+        let result = CheckResult {
+            status: CheckStatus::Ok,
+            summary: "ok".to_string(),
+            metrics: vec![Metric {
+                name: "response_time".to_string(),
+                value: 116.13033300000001,
+                unit: Some("ms".to_string()),
+                warn: None,
+                crit: None,
+            }],
+        };
+        assert!(render_check("http", "check", &result, false).contains("response_time=116.13ms;;"));
+        assert!(render_check("http", "check", &result, true).contains("116.13033300000001"));
+        assert_eq!(format_perf_value(85.0), "85");
+        assert_eq!(format_perf_value(0.001), "0");
+        assert_eq!(format_perf_value(0.5), "0.5");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! `dbops pg queries --long-running [--threshold <dur>]` (default 5m):
 //! active sessions running longer than the threshold, from
 //! `pg_stat_activity`. Without `--long-running` every active session is
-//! listed unfiltered (threshold is ignored). Query text is truncated to
+//! listed unfiltered; giving `--threshold`
+//! alone implies `--long-running`. Query text is truncated to
 //! [`MAX_QUERY_CHARS`] here: `frame::output` only escapes control
 //! characters, it never shortens a value.
 
@@ -33,9 +34,13 @@ WHERE state = 'active' AND query_start IS NOT NULL AND pid <> pg_backend_pid() \
 ORDER BY 4 DESC";
 
 pub async fn run(ctx: &Ctx, long_running: bool, threshold: Option<&str>) -> Result<ExitCode> {
-    let threshold = match threshold {
-        Some(raw) => parse_timeout(raw).context("invalid --threshold value")?,
-        None => DEFAULT_THRESHOLD,
+    let long_running = long_running || threshold.is_some();
+    let threshold = match threshold.map(parse_timeout).transpose() {
+        Ok(t) => t.unwrap_or(DEFAULT_THRESHOLD),
+        Err(err) => {
+            eprintln!("error: invalid --threshold value: {err:#}");
+            return Ok(ExitCode::from(unix::ARGUMENT_ERROR));
+        }
     };
 
     let pg_client = match client::connect(&ctx.profile.postgres, ctx.timeout, ctx.insecure).await {

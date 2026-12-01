@@ -16,6 +16,8 @@ pub struct SysArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SysCommand {
+    /// Local disk, memory, load and docker container check (nagios exit
+    /// codes; disk warns at 80%/90%, memory at 85%/95%)
     Check,
 }
 

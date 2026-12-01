@@ -27,7 +27,8 @@ dbops pg health --json; echo "exit=$?"
 ## 커맨드 트리
 
 전역 플래그(모든 서브커맨드 공통): `--profile <NAME>` `--config <PATH>` `--json`
-`--timeout <DUR>`(기본 5s) `--dry-run` `--yes` `--insecure` `-v/--verbose`
+`--timeout <DUR>`(기본 5s) `--dry-run` `--yes` `--insecure` `-v/--verbose`(사용 중인
+프로파일과 접속 대상을 stderr에 출력)
 
 ### os (OpenSearch/Elasticsearch 호환)
 
@@ -63,7 +64,7 @@ dbops pg health --json; echo "exit=$?"
 | `pg health` | primary/standby lag (nagios) | `--warning` `--critical` |
 | `pg stats` | DB 통계 | `--db` |
 | `pg tables` | 큰 테이블 top N | `--top <N>` |
-| `pg queries` | 장기 실행 쿼리 | `--long-running` `--threshold` |
+| `pg queries` | 실행 중 쿼리(오래된 순) | `--long-running` `--threshold`(주면 `--long-running` 포함) |
 | `pg vacuum` | vacuum/freeze 상태 | |
 | `pg replication` | 복제 상태 | |
 | `pg init schema` | SQL 파일 적용 (트랜잭션 래핑) | `--file` `--db` `--confirm-name` |
@@ -85,7 +86,7 @@ dbops pg health --json; echo "exit=$?"
 | `redis stats` | INFO 요약 | |
 | `redis keyspace` | DB별 키 통계 | |
 | `redis replication` | 복제 상태 | |
-| `redis slowlog` | 느린 커맨드 목록 | `--n <N>` (기본 10) |
+| `redis slowlog` | 느린 커맨드 목록 | `-n/--count <N>` (기본 10) |
 
 ### 그 외
 
@@ -256,6 +257,15 @@ protected_profiles = ["prod"]            # 파괴적 커맨드에 --confirm-name
 `cmd:커맨드`는 셸 명령의 stdout(5초 타임아웃, trailing newline 제거)을 읽는다. 그 외 값은
 리터럴로 취급된다. config 파일 권한이 `0600`이 아니면 실행 시 경고가 출력된다.
 
+커맨드가 쓰는 엔진의 설정만 해석한다. `dbops redis health`는 mongo의 `cmd:` 시크릿을
+실행하지 않으므로, 한 엔진의 vault 장애가 다른 엔진 체크를 깨뜨리지 않는다.
+`http`/`tcp`/`sys`는 config 파일을 아예 읽지 않는다. 시크릿 해석이 실패하면 어느 설정이
+문제인지(`[profiles.prod.mongodb] uri` 등)와 명령의 stderr를 함께 보여준다.
+
+모르는 키는 무시하지 않고 에러로 거부한다. `[profiles.prod.postgresql]`이나 `hots = ...`
+같은 오타는 해당 줄과 올바른 키 목록을 보여주며 실패하고, 조용히 `localhost`로 붙지
+않는다. 접속 에러에는 시도한 호스트가 나오고, `-v`는 접속 전에 그 대상을 출력한다.
+
 ### `DBOPS_*` 환경변수
 
 | 변수 | 대상 필드 |
@@ -330,9 +340,12 @@ exit "$code"
 2. **non-TTY(스크립트/cron) + `--yes` 없음**: 무조건 거부, exit 2. 자동화 스크립트가
    실수로 파괴적 커맨드를 실행하는 걸 막는다.
 3. **보호된 프로파일**(`[safety] protected_profiles`): `--confirm-name <대상이름>`이
-   정확히 일치해야 통과. TTY라면 이름을 다시 입력하라는 프롬프트가 뜨고, non-TTY라면 즉시
-   거부(exit 2).
+   정확히 일치해야 통과. TTY라면 입력할 이름을 보여주는 프롬프트가 뜨고(3회까지),
+   non-TTY라면 기대값을 담은 에러와 함께 즉시 거부(exit 2).
 4. **TTY + `--yes` 없음**: 마지막 "정말 실행?" 확인 프롬프트.
+
+어떤 프롬프트든 띄우기 전에 계획을 대상 프로파일·접속 대상과 함께 먼저 출력한다
+(`profile 'prod' (protected) -> pg01.internal:5432/app`). `--dry-run`과 같은 헤더다.
 5. 위 전부 통과 시에만 실제 적용.
 
 즉 CI/자동화에서 돌리려면 `--yes`가 필수고, `prod`처럼 보호된 프로파일이면 `--yes`가

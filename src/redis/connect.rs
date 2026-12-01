@@ -30,10 +30,17 @@ pub async fn connect(ctx: &Ctx) -> Result<MultiplexedConnection> {
         info = info.set_addr(addr);
     }
 
+    let target = info.addr().to_string();
     let client = redis::Client::open(info)?;
     let conn = tokio::time::timeout(ctx.timeout, client.get_multiplexed_async_connection())
         .await
-        .map_err(|_| anyhow!("redis connection timed out after {:?}", ctx.timeout))??;
+        .map_err(|_| {
+            anyhow!(
+                "redis connection to {target} timed out after {:?}",
+                ctx.timeout
+            )
+        })?
+        .map_err(|err| anyhow!("redis connection to {target} failed: {err}"))?;
     Ok(conn)
 }
 
